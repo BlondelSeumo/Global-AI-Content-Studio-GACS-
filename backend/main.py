@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 ROOT=Path(os.getenv('GACS_DATA', str(Path(__file__).parent/'data')))
 ROOT.mkdir(parents=True,exist_ok=True)
-app=FastAPI(title='GACS',version='0.4.0')
+app=FastAPI(title='GACS',version='0.6.0')
 app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['*'],allow_headers=['*'])
 def db():
     c=sqlite3.connect(ROOT/'projects.db'); c.row_factory=sqlite3.Row
@@ -50,7 +50,7 @@ def generate(id:str,s:Script):
     if s.chapter>chapters:raise HTTPException(400,'Chapter exceeds project duration')
     length=min(5,r['minutes']-(s.chapter-1)*5)
     prompt=f"Write original educational narration in {r['language']} about {r['topic']}. Chapter {s.chapter} of {chapters}, approximately {round(length*130)} spoken words. Include scene suggestions separately. Avoid invented facts and flag claims needing verification. Do not repeat introductions in later chapters."
-    result=local('/api/generate',{'model':s.model,'prompt':prompt,'stream':False,'options':{'num_predict':3000}})['response']
+    result=local('/api/generate',{'model':s.model,'prompt':prompt,'stream':False,'keep_alive':0,'options':{'num_predict':3000}})['response']
     with db() as c:
         old=c.execute('SELECT script FROM projects WHERE id=?',(id,)).fetchone()[0]
         c.execute('UPDATE projects SET script=? WHERE id=?',(old+f'\n\n--- Chapter {s.chapter} ---\n'+result,id))
@@ -75,6 +75,10 @@ class Build(BaseModel):
     aspect:str='16:9'
     motion:bool=True
     music:str=''
+    ai_images:bool=True
+    checkpoint:str='v1-5-pruned-emaonly.safetensors'
+    visual_style:str='cinematic documentary photography'
+    scene_seconds:int=Field(default=15,ge=5,le=60)
 
 def project(id):
     with db() as c:r=c.execute('SELECT * FROM projects WHERE id=?',(id,)).fetchone()
@@ -91,20 +95,24 @@ def edit(id:str,e:Edit):
         with db() as c:c.execute('UPDATE projects SET script=? WHERE id=?',(e.script,id))
     return {'ok':True}
 
-def scenes(script):
-    out=[];title='Introduction';skip=False
+def scenes(script, limit=45):
+    out=[]; title='Introduction'; skip=False; pending=[]
+    def flush():
+        if pending: out.append({'title':title,'narration':' '.join(pending)}); pending.clear()
     for line in script.splitlines():
         line=line.strip()
-        if re.match(r'^--- Chapter',line):title=line.strip('- ');skip=False;continue
-        if re.match(r'^#+\s*Scene Suggestions',line,re.I):skip=True;continue
-        if skip:continue
-        if line.startswith('#'):title=line.lstrip('# ').strip();continue
-        if not line or line.startswith('['):continue
+        if re.match(r'^--- Chapter',line):
+            flush(); title=line.strip('- '); skip=False; continue
+        if re.match(r'^#+\s*Scene Suggestions',line,re.I): flush(); skip=True; continue
+        if skip: continue
+        if line.startswith('#'): flush(); title=line.lstrip('# ').strip(); continue
+        if not line or line.startswith('['): continue
         line=re.sub(r'^Narrator:\s*','',line).strip('"').replace('**','')
-        words=line.split()
-        for i in range(0,len(words),45):
-            out.append({'title':title,'narration':' '.join(words[i:i+45])})
-    return out
+        for sentence in re.split(r'(?<=[.!?。！？])\s+|(?<=[。！？])',line):
+            if not sentence.strip(): continue
+            if pending and len(' '.join(pending).split())+len(sentence.split())>limit: flush()
+            pending.append(sentence.strip())
+    flush(); return out
 
 def command(args):
     r=subprocess.run([str(a) for a in args],capture_output=True,text=True,errors='replace',timeout=1800)
@@ -112,6 +120,13 @@ def command(args):
     return r.stdout
 
 def speak(text,path,voice='',engine_name='system',model=''):
+    if engine_name=='edge':
+        import asyncio, edge_tts
+        if not voice: raise RuntimeError('Select an Edge neural voice')
+        temp=path.with_suffix('.mp3')
+        asyncio.run(edge_tts.Communicate(text,voice).save(str(temp)))
+        command(['ffmpeg','-y','-i',temp,path]); temp.unlink(missing_ok=True)
+        return
     if engine_name=='piper':
         exe=shutil.which('piper')
         if not exe:raise RuntimeError('Piper not found on PATH')
@@ -166,20 +181,34 @@ def slide(scene,path,index,total,b):
 def stamp(t):
     ms=round(t*1000);return f'{ms//3600000:02}:{ms//60000%60:02}:{ms//1000%60:02},{ms%1000:03}'
 def render(id,script,b,update):
-    p=workspace(id);ss=scenes(script)
+    p=workspace(id);ss=scenes(script,max(10,round(b.scene_seconds*2.5)))
+    from cinematic import prepare,fit
+    cancelled=lambda: jobs[id].get("cancel_requested",False)
+    if not ss:raise RuntimeError('No narration found')
+    if b.ai_images:
+        from visual import call
+        if b.checkpoint not in call("/models/checkpoints"):raise RuntimeError("Checkpoint not installed")
+        for i,s in enumerate(ss,1):
+            source,prompt=prepare(s,i,p/"scene_images",b,project(id)["topic"],local,lambda stage:update(f"{stage}: scene {i}/{len(ss)}",10+int(65*(i-1)/len(ss))),cancelled)
+            s.update(image=source.name,prompt=prompt)
+            (p/'storyboard.json').write_text(json.dumps(ss,ensure_ascii=False,indent=2),encoding='utf-8')
+        (p/"storyboard.json").write_text(json.dumps(ss,ensure_ascii=False,indent=2),encoding="utf-8")
     if not ss:raise RuntimeError('No narration found')
     ff=shutil.which('ffmpeg');probe=shutil.which('ffprobe')
     if not ff or not probe:raise RuntimeError('FFmpeg/FFprobe not detected; restart backend with updated PATH')
     work=p/'render';work.mkdir(exist_ok=True);subs=[];elapsed=0;clips=[]
     (p/'script.txt').write_text(script,encoding='utf-8')
     for i,s in enumerate(ss,1):
-        update(f'Voice and rendering scene {i}/{len(ss)}',10+int(85*(i-1)/len(ss)))
+        if cancelled():raise InterruptedError('Cancelled')
+        update(f'Voice and rendering scene {i}/{len(ss)}',75+int(20*(i-1)/len(ss)))
         audio=work/f'{i:04}.wav';audio.unlink(missing_ok=True);png=work/f'{i:04}.png';clip=work/f'{i:04}.mp4'
-        speak(s['narration'],audio,b.voice,b.engine,b.piper_model);slide(s,png,i,len(ss),b)
+        speak(s['narration'],audio,b.voice,b.engine,b.piper_model)
+        if b.ai_images:fit(p/'scene_images'/s['image'],png,dimensions(b))
+        else:slide(s,png,i,len(ss),b)
         duration=float(command([probe,'-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',audio]).strip())
         w,h=dimensions(b)
-        filters=['-vf',f"zoompan=z='min(1.035,1+on*0.00015)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={w}x{h}:fps=24"] if b.motion else []
-        command([ff,'-y','-loop','1','-framerate','24','-i',png,'-i',audio,*filters,'-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2','-shortest',clip]);clips.append(clip.name)
+        filters=['-vf',f"zoompan=z='min(1.035,1+on*0.00015)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={w}x{h}:fps=30"] if b.motion else []
+        command([ff,'-y','-loop','1','-framerate','30','-i',png,'-i',audio,*filters,'-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2','-shortest',clip]);clips.append(clip.name)
         words=s['narration'].split();chunks=[words[j:j+10] for j in range(0,len(words),10)]
         for j,ch in enumerate(chunks):subs.append(f'{len(subs)+1}\n{stamp(elapsed+duration*j/len(chunks))} --> {stamp(elapsed+duration*(j+1)/len(chunks))}\n'+ ' '.join(ch)+'\n')
         s['duration']=duration;elapsed+=duration
@@ -200,40 +229,56 @@ def worker(id,b):
             if any(c<1 or c>n for c in chapters):raise ValueError('Invalid chapter')
             parts={} if b.mode!='chapter' else {int(m.group(1)):m.group(2).strip() for m in re.finditer(r'--- Chapter (\d+) ---\s*(.*?)(?=--- Chapter \d+ ---|\Z)',script,re.S)}
             for j,c in enumerate(chapters):
+                if jobs[id].get("cancel_requested"):raise InterruptedError("Cancelled")
                 update(f'Generating chapter {c}/{n}',int( (8 if b.mode=='full' else 90)*j/len(chapters)))
                 prompt=f"Write only spoken narration in {r['language']} on {r['topic']}, chapter {c} of {n}, about {round(min(5,r['minutes']-(c-1)*5)*150)} words. Use short paragraphs and markdown headings. No scene directions, no stage instructions. Previous chapter summary context: {parts.get(c-1,'')[-1200:]}"
                 target=round(min(5,r['minutes']-(c-1)*5)*150)
                 prompt+=f' Aim for {target} spoken words, not an outline. Develop concrete examples.'
-                parts[c]=local('/api/generate',{'model':b.model,'prompt':prompt,'stream':False,'options':{'num_predict':2200}})['response']
+                parts[c]=local('/api/generate',{'model':b.model,'prompt':prompt,'stream':False,'keep_alive':0,'options':{'num_predict':2200}})['response']
                 for attempt in range(2):
                     count=sum(len(x['narration'].split()) for x in scenes(parts[c]))
                     if count>=target*.9:break
-                    extra=local('/api/generate',{'model':b.model,'prompt':f"Continue this narration in {r['language']} with {target-count} additional spoken words, new examples, no repeated introduction or scene directions: {parts[c][-1800:]}",'stream':False,'options':{'num_predict':1800}})['response']
+                    extra=local('/api/generate',{'model':b.model,'prompt':f"Continue this narration in {r['language']} with {target-count} additional spoken words, new examples, no repeated introduction or scene directions: {parts[c][-1800:]}",'stream':False,'keep_alive':0,'options':{'num_predict':1800}})['response']
                     parts[c]+='\n\n'+extra
                 script='\n\n'.join(f'--- Chapter {k} ---\n{v}' for k,v in sorted(parts.items()))
                 with db() as conn:conn.execute('UPDATE projects SET script=? WHERE id=?',(script,id))
         if b.mode in ('video','full'):render(id,script,b,update)
-        elif b.mode=='storyboard':(workspace(id)/'storyboard.json').write_text(json.dumps(scenes(script),ensure_ascii=False,indent=2),encoding='utf-8')
+        elif b.mode=='storyboard':(workspace(id)/'storyboard.json').write_text(json.dumps(scenes(script,max(10,round(b.scene_seconds*2.5))),ensure_ascii=False,indent=2),encoding='utf-8')
         jobs[id].update(state='done',stage='Completed',progress=100)
+    except InterruptedError:jobs[id].update(state='cancelled',stage='Cancelled; completed images retained')
     except Exception as e:jobs[id].update(state='error',stage=str(getattr(e,'detail',e)))
+    finally:jobs[id]['ended']=time.time()
 @app.post('/projects/{id}/build')
 def build(id:str,b:Build):
     project(id)
-    if b.engine not in ('system','piper') or b.resolution not in ('720p','1080p') or b.aspect not in ('16:9','9:16','1:1'):raise HTTPException(400,'Invalid production settings')
+    if b.engine not in ('system','piper','edge') or b.resolution not in ('720p','1080p') or b.aspect not in ('16:9','9:16','1:1'):raise HTTPException(400,'Invalid production settings')
     if b.mode not in ('all','chapter','full','video','storyboard'):raise HTTPException(400,'Invalid mode')
     with lock:
         if any(j['state']=='running' for j in jobs.values()):raise HTTPException(409,'Another job is running')
-        jobs[id]={'state':'running','stage':'Starting','progress':0};threading.Thread(target=worker,args=(id,b),daemon=True).start()
+        jobs[id]={'state':'running','stage':'Starting','progress':0,'started':time.time()};threading.Thread(target=worker,args=(id,b),daemon=True).start()
     return jobs[id]
 @app.get('/projects/{id}/status')
 def status(id:str):
-    p=workspace(id);return {**jobs.get(id,{'state':'idle','stage':'Ready','progress':0}),'video':(p/'final.mp4').exists(),'storyboard':(p/'storyboard.json').exists()}
+    p=workspace(id);j=jobs.get(id,{});elapsed=max(0,int(j.get('ended',time.time())-j.get('started',time.time()))) if j else 0;return {'elapsed':elapsed,**jobs.get(id,{'state':'idle','stage':'Ready','progress':0}),'video':(p/'final.mp4').exists(),'storyboard':(p/'storyboard.json').exists()}
 @app.get('/projects/{id}/asset/{name}')
 def asset(id:str,name:str):
     if name not in ('final.mp4','storyboard.json','subtitles.srt','script.txt'):raise HTTPException(404)
     p=workspace(id)/name
     if not p.is_file():raise HTTPException(404,'Asset not generated')
     return FileResponse(p,media_type='video/mp4' if name=='final.mp4' else None)
+
+@app.post('/projects/{id}/cancel')
+def cancel_production(id:str):
+    project(id)
+    if jobs.get(id,{}).get('state')=='running':jobs[id]['cancel_requested']=True
+    return jobs.get(id,{})
+
+@app.get('/projects/{id}/scene-image/{name}')
+def scene_image(id:str,name:str):
+    if not re.fullmatch(r'[a-f0-9]{20}\.png',name):raise HTTPException(404)
+    p=workspace(id)/'scene_images'/name
+    if not p.is_file():raise HTTPException(404)
+    return FileResponse(p,media_type='image/png')
 
 from visual import router as visual_router
 app.include_router(visual_router)

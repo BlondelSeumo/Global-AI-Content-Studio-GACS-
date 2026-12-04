@@ -4,3 +4,5 @@ psutil>=6,<8
 
 Pillow>=10,<13
 pyttsx3>=2.98,<3
+
+edge-tts>=7,<8

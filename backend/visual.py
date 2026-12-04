@@ -21,7 +21,7 @@ class ImageRequest(BaseModel):
     steps:int=Field(default=20,ge=1,le=40)
     cfg:float=Field(default=7,ge=1,le=15)
     seed:int=Field(default=-1,ge=-1,le=2147483647)
-PROFILES={'fast':(384,384),'standard':(512,512),'quality':(512,512),'landscape':(768,512),'portrait':(512,768)}
+PROFILES={'cinematic_landscape':(640,384),'cinematic_portrait':(384,640),'fast':(384,384),'standard':(512,512),'quality':(512,512),'landscape':(768,512),'portrait':(512,768)}
 def workflow(b,seed):
     w,h=PROFILES[b.profile]
     def n(c,**kw):return {'class_type':c,'inputs':kw}
@@ -57,6 +57,8 @@ def worker(id,b):
     except Exception as e:j.update(state='error',error=str(e))
 @router.post('/jobs')
 def submit(b:ImageRequest):
+    import main
+    if any(j['state']=='running' for j in main.jobs.values()):raise HTTPException(409,'Production job active')
     if b.profile not in PROFILES:raise HTTPException(400,'Invalid profile')
     try:models=call('/models/checkpoints')
     except Exception as e:raise HTTPException(503,str(e))
