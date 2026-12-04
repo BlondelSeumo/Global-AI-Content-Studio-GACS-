@@ -34,3 +34,6 @@ Overlay this release on v0.4 after backing up and stopping frontend/backend. Kee
 
 ## v0.6 — narration and scene segmentation
 Overlay on v0.5; preserve data, ComfyUI, generated, workflows and virtual environment. Install requirements again. Edge neural voices require internet and send narration text to the online service; select a matching voice. Windows and optional Piper remain offline. Sentence-aware segmentation is heuristic and may split abbreviations; long sentences are retained. Storyboard preview uses the selected scene duration. Elapsed time is displayed and scene image metadata is saved progressively. Retry rendering to reuse cached images; audio and video clips are regenerated. Kokoro, exact subtitle alignment, persistent job resume and ETA are not implemented in this increment. Python syntax and segmentation smoke tests passed; live Windows, neural voice and frontend UAT pending.
+
+## v0.7
+No new dependencies. Render existing script with unchanged settings to reuse cached audio and AI images. Clips are re-encoded. ETA is approximate. Speed applies to Windows and Edge only. Full job recovery and voice preview are deferred.

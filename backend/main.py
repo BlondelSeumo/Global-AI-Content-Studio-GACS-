@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 ROOT=Path(os.getenv('GACS_DATA', str(Path(__file__).parent/'data')))
 ROOT.mkdir(parents=True,exist_ok=True)
-app=FastAPI(title='GACS',version='0.6.0')
+app=FastAPI(title='GACS',version='0.7.0')
 app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['*'],allow_headers=['*'])
 def db():
     c=sqlite3.connect(ROOT/'projects.db'); c.row_factory=sqlite3.Row
@@ -57,7 +57,7 @@ def generate(id:str,s:Script):
     return {'script':result}
 
 # v0.2 production pipeline
-import re, math, threading, time, wave, textwrap
+import re, math, threading, time, wave, textwrap, hashlib
 from fastapi.responses import FileResponse
 from PIL import Image, ImageDraw, ImageFont
 jobs={}
@@ -78,6 +78,8 @@ class Build(BaseModel):
     ai_images:bool=True
     checkpoint:str='v1-5-pruned-emaonly.safetensors'
     visual_style:str='cinematic documentary photography'
+    rate:int=Field(default=0,ge=-50,le=50)
+    music_volume:float=Field(default=.10,ge=0,le=1)
     scene_seconds:int=Field(default=15,ge=5,le=60)
 
 def project(id):
@@ -119,12 +121,12 @@ def command(args):
     if r.returncode:raise RuntimeError(r.stderr[-2000:] or r.stdout[-2000:])
     return r.stdout
 
-def speak(text,path,voice='',engine_name='system',model=''):
+def speak(text,path,voice='',engine_name='system',model='',rate=0):
     if engine_name=='edge':
         import asyncio, edge_tts
         if not voice: raise RuntimeError('Select an Edge neural voice')
         temp=path.with_suffix('.mp3')
-        asyncio.run(edge_tts.Communicate(text,voice).save(str(temp)))
+        asyncio.run(edge_tts.Communicate(text,voice,rate=f'{rate:+d}%').save(str(temp)))
         command(['ffmpeg','-y','-i',temp,path]); temp.unlink(missing_ok=True)
         return
     if engine_name=='piper':
@@ -138,7 +140,7 @@ def speak(text,path,voice='',engine_name='system',model=''):
     engine=pyttsx3.init()
     try:
         if voice:engine.setProperty('voice',voice)
-        engine.setProperty('rate',150)
+        engine.setProperty('rate',round(150*(1+rate/100)))
         engine.save_to_file(text,str(path));engine.runAndWait()
     finally:engine.stop()
     if not path.exists() or path.stat().st_size<100:raise RuntimeError('Voice engine produced no audio')
@@ -201,8 +203,13 @@ def render(id,script,b,update):
     for i,s in enumerate(ss,1):
         if cancelled():raise InterruptedError('Cancelled')
         update(f'Voice and rendering scene {i}/{len(ss)}',75+int(20*(i-1)/len(ss)))
-        audio=work/f'{i:04}.wav';audio.unlink(missing_ok=True);png=work/f'{i:04}.png';clip=work/f'{i:04}.mp4'
-        speak(s['narration'],audio,b.voice,b.engine,b.piper_model)
+        key=hashlib.sha256(json.dumps([s['narration'],b.voice,b.engine,b.piper_model,b.rate],ensure_ascii=False).encode()).hexdigest()[:24]
+        audio=work/f'{key}.wav';png=work/f'{i:04}.png';clip=work/f'{i:04}.mp4'
+        if not audio.is_file():
+            tmp=work/f'{key}.pending.wav';tmp.unlink(missing_ok=True)
+            speak(s['narration'],tmp,b.voice,b.engine,b.piper_model,b.rate)
+            command([probe,'-v','error','-show_entries','format=duration',tmp]);tmp.replace(audio)
+        if cancelled():raise InterruptedError('Cancelled')
         if b.ai_images:fit(p/'scene_images'/s['image'],png,dimensions(b))
         else:slide(s,png,i,len(ss),b)
         duration=float(command([probe,'-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',audio]).strip())
@@ -211,13 +218,15 @@ def render(id,script,b,update):
         command([ff,'-y','-loop','1','-framerate','30','-i',png,'-i',audio,*filters,'-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2','-shortest',clip]);clips.append(clip.name)
         words=s['narration'].split();chunks=[words[j:j+10] for j in range(0,len(words),10)]
         for j,ch in enumerate(chunks):subs.append(f'{len(subs)+1}\n{stamp(elapsed+duration*j/len(chunks))} --> {stamp(elapsed+duration*(j+1)/len(chunks))}\n'+ ' '.join(ch)+'\n')
-        s['duration']=duration;elapsed+=duration
+        s['duration']=duration;s['status']='rendered';elapsed+=duration
+        (p/'storyboard.json').write_text(json.dumps(ss,ensure_ascii=False,indent=2),encoding='utf-8')
     (work/'concat.txt').write_text('\n'.join("file '"+x+"'" for x in clips),encoding='utf-8');(p/'subtitles.srt').write_text('\n'.join(subs),encoding='utf-8');(p/'storyboard.json').write_text(json.dumps(ss,ensure_ascii=False,indent=2),encoding='utf-8')
+    if cancelled():raise InterruptedError('Cancelled')
     update('Combining scenes',97)
     command([ff,'-y','-f','concat','-safe','0','-i',work/'concat.txt','-i',p/'subtitles.srt','-map','0:v','-map','0:a','-map','1:0','-c:v','copy','-c:a','copy','-c:s','mov_text','-movflags','+faststart',p/'pending.mp4']);
     if b.music:
         if not Path(b.music).is_file():raise RuntimeError('Music file not found')
-        command([ff,'-y','-i',p/'pending.mp4','-stream_loop','-1','-i',b.music,'-filter_complex','[1:a]volume=0.10[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]','-map','0:v','-map','[a]','-map','0:s?','-c:v','copy','-c:a','aac','-c:s','copy','-movflags','+faststart',p/'mixed.mp4']);(p/'mixed.mp4').replace(p/'pending.mp4')
+        command([ff,'-y','-i',p/'pending.mp4','-stream_loop','-1','-i',b.music,'-filter_complex',f'[1:a]volume={b.music_volume}[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]','-map','0:v','-map','[a]','-map','0:s?','-c:v','copy','-c:a','aac','-c:s','copy','-movflags','+faststart',p/'mixed.mp4']);(p/'mixed.mp4').replace(p/'pending.mp4')
     (p/'pending.mp4').replace(p/'final.mp4')
 
 def worker(id,b):
@@ -259,7 +268,7 @@ def build(id:str,b:Build):
     return jobs[id]
 @app.get('/projects/{id}/status')
 def status(id:str):
-    p=workspace(id);j=jobs.get(id,{});elapsed=max(0,int(j.get('ended',time.time())-j.get('started',time.time()))) if j else 0;return {'elapsed':elapsed,**jobs.get(id,{'state':'idle','stage':'Ready','progress':0}),'video':(p/'final.mp4').exists(),'storyboard':(p/'storyboard.json').exists()}
+    p=workspace(id);j=jobs.get(id,{});elapsed=max(0,int(j.get('ended',time.time())-j.get('started',time.time()))) if j else 0;return {'elapsed':elapsed,'eta':round(elapsed*(100-j['progress'])/j['progress']) if j.get('state')=='running' and j.get('progress',0)>0 else None,**jobs.get(id,{'state':'idle','stage':'Ready','progress':0}),'video':(p/'final.mp4').exists(),'storyboard':(p/'storyboard.json').exists()}
 @app.get('/projects/{id}/asset/{name}')
 def asset(id:str,name:str):
     if name not in ('final.mp4','storyboard.json','subtitles.srt','script.txt'):raise HTTPException(404)
