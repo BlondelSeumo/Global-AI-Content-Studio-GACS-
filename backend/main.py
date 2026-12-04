@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 ROOT=Path(os.getenv('GACS_DATA', str(Path(__file__).parent/'data')))
 ROOT.mkdir(parents=True,exist_ok=True)
-app=FastAPI(title='GACS',version='0.2.0')
+app=FastAPI(title='GACS',version='0.3.0')
 app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['*'],allow_headers=['*'])
 def db():
     c=sqlite3.connect(ROOT/'projects.db'); c.row_factory=sqlite3.Row
@@ -69,6 +69,12 @@ class Build(BaseModel):
     mode:str='video'
     chapter:int=1
     voice:str=''
+    engine:str='system'
+    piper_model:str=''
+    resolution:str='720p'
+    aspect:str='16:9'
+    motion:bool=True
+    music:str=''
 
 def project(id):
     with db() as c:r=c.execute('SELECT * FROM projects WHERE id=?',(id,)).fetchone()
@@ -105,7 +111,14 @@ def command(args):
     if r.returncode:raise RuntimeError(r.stderr[-2000:] or r.stdout[-2000:])
     return r.stdout
 
-def speak(text,path,voice=''):
+def speak(text,path,voice='',engine_name='system',model=''):
+    if engine_name=='piper':
+        exe=shutil.which('piper')
+        if not exe:raise RuntimeError('Piper not found on PATH')
+        if not Path(model).is_file():raise RuntimeError('Piper ONNX model not found')
+        r=subprocess.run([exe,'--model',model,'--output_file',str(path)],input=text.encode('utf-8'),capture_output=True,timeout=300)
+        if r.returncode or not path.exists() or path.stat().st_size<100:raise RuntimeError('Piper failed: '+r.stderr.decode(errors='replace')[-1000:])
+        return
     import pyttsx3
     engine=pyttsx3.init()
     try:
@@ -121,20 +134,38 @@ def voices():
     try:return [{'id':v.id,'name':v.name} for v in e.getProperty('voices')]
     finally:e.stop()
 
-def slide(scene,path,index,total):
-    im=Image.new('RGB',(1280,720),'#101b2d');d=ImageDraw.Draw(im)
-    def font(size):
-        for f in [Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'/'arial.ttf','DejaVuSans.ttf']:
-            try:return ImageFont.truetype(str(f),size)
+def dimensions(b):
+    h=1080 if b.resolution=='1080p' else 720
+    return (h*16//9,h) if b.aspect=='16:9' else ((h,h*16//9) if b.aspect=='9:16' else (h,h))
+def slide(scene,path,index,total,b):
+    w,h=dimensions(b);im=Image.new('RGB',(w,h),'#101b2d');d=ImageDraw.Draw(im)
+    scale=min(w,h)/720
+    def font(size,bold=False):
+        for f in [Path(os.environ.get('WINDIR','C:/Windows'))/'Fonts'/('arialbd.ttf' if bold else 'arial.ttf'),'DejaVuSans-Bold.ttf' if bold else 'DejaVuSans.ttf']:
+            try:return ImageFont.truetype(str(f),max(12,int(size*scale)))
             except OSError:pass
         return ImageFont.load_default()
-    d.rectangle((0,0,1280,12),fill='#e8bd70');d.text((70,55),'GLOBAL AI CONTENT STUDIO',font=font(24),fill='#e8bd70')
-    d.multiline_text((70,125),'\n'.join(textwrap.wrap(scene['title'],40))[:150],font=font(42),fill='white',spacing=8)
-    d.multiline_text((70,300),'\n'.join(textwrap.wrap(scene['narration'],65)),font=font(30),fill='#dce7f6',spacing=12)
-    d.text((70,665),f'SCENE {index} / {total}',font=font(22),fill='#e8bd70');im.save(path)
+    def wrap(text,f,maxw):
+        lines=[];line=''
+        for word in text.split():
+            test=(line+' '+word).strip()
+            if line and d.textlength(test,font=f)>maxw:lines.append(line);line=word
+            else:line=test
+        return '\n'.join(lines+[line])
+    m=int(min(w,h)*.09);accent=['#e8bd70','#72c9d1','#a7b9f5'][index%3]
+    d.rectangle((0,0,w,int(h*.012)),fill=accent)
+    d.ellipse((w*.76,-h*.17,w*1.15,h*.32),fill='#20354e')
+    d.text((m,m),'GLOBAL AI CONTENT STUDIO',font=font(20,True),fill=accent)
+    title=wrap(scene['title'],font(38,True),w-2*m)
+    d.multiline_text((m,h*.20),title,font=font(38,True),fill='white',spacing=6)
+    words=scene['narration'].split(); summary=' '.join(words[:22])+('…' if len(words)>22 else '')
+    d.rounded_rectangle((m,h*.43,w-m,h*.78),radius=int(18*scale),fill='#1c3048')
+    d.multiline_text((m*1.3,h*.48),wrap(summary,font(28),w-2.6*m),font=font(28),fill='#e4edf7',spacing=9)
+    d.rectangle((m,h*.89,w-m,h*.90),fill='#34485f');d.rectangle((m,h*.89,m+(w-2*m)*index/total,h*.90),fill=accent)
+    d.text((m,h*.92),f'SCENE {index:02} / {total:02}',font=font(18),fill=accent);im.save(path)
 def stamp(t):
     ms=round(t*1000);return f'{ms//3600000:02}:{ms//60000%60:02}:{ms//1000%60:02},{ms%1000:03}'
-def render(id,script,voice,update):
+def render(id,script,b,update):
     p=workspace(id);ss=scenes(script)
     if not ss:raise RuntimeError('No narration found')
     ff=shutil.which('ffmpeg');probe=shutil.which('ffprobe')
@@ -144,15 +175,21 @@ def render(id,script,voice,update):
     for i,s in enumerate(ss,1):
         update(f'Voice and rendering scene {i}/{len(ss)}',10+int(85*(i-1)/len(ss)))
         audio=work/f'{i:04}.wav';audio.unlink(missing_ok=True);png=work/f'{i:04}.png';clip=work/f'{i:04}.mp4'
-        speak(s['narration'],audio,voice);slide(s,png,i,len(ss))
+        speak(s['narration'],audio,b.voice,b.engine,b.piper_model);slide(s,png,i,len(ss),b)
         duration=float(command([probe,'-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',audio]).strip())
-        command([ff,'-y','-loop','1','-framerate','24','-i',png,'-i',audio,'-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2','-shortest',clip]);clips.append(clip.name)
+        w,h=dimensions(b)
+        filters=['-vf',f"zoompan=z='min(1.035,1+on*0.00015)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={w}x{h}:fps=24"] if b.motion else []
+        command([ff,'-y','-loop','1','-framerate','24','-i',png,'-i',audio,*filters,'-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2','-shortest',clip]);clips.append(clip.name)
         words=s['narration'].split();chunks=[words[j:j+10] for j in range(0,len(words),10)]
         for j,ch in enumerate(chunks):subs.append(f'{len(subs)+1}\n{stamp(elapsed+duration*j/len(chunks))} --> {stamp(elapsed+duration*(j+1)/len(chunks))}\n'+ ' '.join(ch)+'\n')
         s['duration']=duration;elapsed+=duration
     (work/'concat.txt').write_text('\n'.join("file '"+x+"'" for x in clips),encoding='utf-8');(p/'subtitles.srt').write_text('\n'.join(subs),encoding='utf-8');(p/'storyboard.json').write_text(json.dumps(ss,ensure_ascii=False,indent=2),encoding='utf-8')
     update('Combining scenes',97)
-    command([ff,'-y','-f','concat','-safe','0','-i',work/'concat.txt','-i',p/'subtitles.srt','-map','0:v','-map','0:a','-map','1:0','-c:v','copy','-c:a','copy','-c:s','mov_text','-movflags','+faststart',p/'pending.mp4']);(p/'pending.mp4').replace(p/'final.mp4')
+    command([ff,'-y','-f','concat','-safe','0','-i',work/'concat.txt','-i',p/'subtitles.srt','-map','0:v','-map','0:a','-map','1:0','-c:v','copy','-c:a','copy','-c:s','mov_text','-movflags','+faststart',p/'pending.mp4']);
+    if b.music:
+        if not Path(b.music).is_file():raise RuntimeError('Music file not found')
+        command([ff,'-y','-i',p/'pending.mp4','-stream_loop','-1','-i',b.music,'-filter_complex','[1:a]volume=0.10[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]','-map','0:v','-map','[a]','-map','0:s?','-c:v','copy','-c:a','aac','-c:s','copy','-movflags','+faststart',p/'mixed.mp4']);(p/'mixed.mp4').replace(p/'pending.mp4')
+    (p/'pending.mp4').replace(p/'final.mp4')
 
 def worker(id,b):
     def update(stage,progress):jobs[id].update(stage=stage,progress=progress)
@@ -164,16 +201,25 @@ def worker(id,b):
             parts={} if b.mode!='chapter' else {int(m.group(1)):m.group(2).strip() for m in re.finditer(r'--- Chapter (\d+) ---\s*(.*?)(?=--- Chapter \d+ ---|\Z)',script,re.S)}
             for j,c in enumerate(chapters):
                 update(f'Generating chapter {c}/{n}',int( (8 if b.mode=='full' else 90)*j/len(chapters)))
-                prompt=f"Write only spoken narration in {r['language']} on {r['topic']}, chapter {c} of {n}, about {round(min(5,r['minutes']-(c-1)*5)*130)} words. Use short paragraphs and markdown headings. No scene directions, no stage instructions. Previous chapter summary context: {parts.get(c-1,'')[-1200:]}"
-                parts[c]=local('/api/generate',{'model':b.model,'prompt':prompt,'stream':False,'options':{'num_predict':2200}})['response'];script='\n\n'.join(f'--- Chapter {k} ---\n{v}' for k,v in sorted(parts.items()))
+                prompt=f"Write only spoken narration in {r['language']} on {r['topic']}, chapter {c} of {n}, about {round(min(5,r['minutes']-(c-1)*5)*150)} words. Use short paragraphs and markdown headings. No scene directions, no stage instructions. Previous chapter summary context: {parts.get(c-1,'')[-1200:]}"
+                target=round(min(5,r['minutes']-(c-1)*5)*150)
+                prompt+=f' Aim for {target} spoken words, not an outline. Develop concrete examples.'
+                parts[c]=local('/api/generate',{'model':b.model,'prompt':prompt,'stream':False,'options':{'num_predict':2200}})['response']
+                for attempt in range(2):
+                    count=sum(len(x['narration'].split()) for x in scenes(parts[c]))
+                    if count>=target*.9:break
+                    extra=local('/api/generate',{'model':b.model,'prompt':f"Continue this narration in {r['language']} with {target-count} additional spoken words, new examples, no repeated introduction or scene directions: {parts[c][-1800:]}",'stream':False,'options':{'num_predict':1800}})['response']
+                    parts[c]+='\n\n'+extra
+                script='\n\n'.join(f'--- Chapter {k} ---\n{v}' for k,v in sorted(parts.items()))
                 with db() as conn:conn.execute('UPDATE projects SET script=? WHERE id=?',(script,id))
-        if b.mode in ('video','full'):render(id,script,b.voice,update)
+        if b.mode in ('video','full'):render(id,script,b,update)
         elif b.mode=='storyboard':(workspace(id)/'storyboard.json').write_text(json.dumps(scenes(script),ensure_ascii=False,indent=2),encoding='utf-8')
         jobs[id].update(state='done',stage='Completed',progress=100)
     except Exception as e:jobs[id].update(state='error',stage=str(getattr(e,'detail',e)))
 @app.post('/projects/{id}/build')
 def build(id:str,b:Build):
     project(id)
+    if b.engine not in ('system','piper') or b.resolution not in ('720p','1080p') or b.aspect not in ('16:9','9:16','1:1'):raise HTTPException(400,'Invalid production settings')
     if b.mode not in ('all','chapter','full','video','storyboard'):raise HTTPException(400,'Invalid mode')
     with lock:
         if any(j['state']=='running' for j in jobs.values()):raise HTTPException(409,'Another job is running')
