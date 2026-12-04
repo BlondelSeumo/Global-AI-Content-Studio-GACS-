@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 ROOT=Path(os.getenv('GACS_DATA', str(Path(__file__).parent/'data')))
 ROOT.mkdir(parents=True,exist_ok=True)
-app=FastAPI(title='GACS',version='0.3.0')
+app=FastAPI(title='GACS',version='0.4.0')
 app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['*'],allow_headers=['*'])
 def db():
     c=sqlite3.connect(ROOT/'projects.db'); c.row_factory=sqlite3.Row
@@ -234,3 +234,6 @@ def asset(id:str,name:str):
     p=workspace(id)/name
     if not p.is_file():raise HTTPException(404,'Asset not generated')
     return FileResponse(p,media_type='video/mp4' if name=='final.mp4' else None)
+
+from visual import router as visual_router
+app.include_router(visual_router)
