@@ -1,25 +1,19 @@
-# Global AI Content Studio v0.1
-Local prototype: React/TypeScript/Vite, FastAPI, SQLite, Ollama. SQLite is deliberately used for this first release to avoid database setup; PostgreSQL migration is planned. No cloud API calls. Requires Windows authorization if employer-owned.
+# GACS v0.2
+Upgrade from v0.1: stop both servers, back up your entire existing folder (especially backend/data/projects.db), then copy the contents of this release over the existing folder. Do not delete backend/data. The existing SQLite schema is unchanged. Localhost only; no authentication.
 
-## Windows setup
-Install Python 3.11 or 3.12, Node.js 22, and Ollama if not already installed. In PowerShell, extract this archive to C:\Development\Global-AI-Content-Studio. Open two terminals.
-
-Backend:
-```
-cd C:\Development\Global-AI-Content-Studio\backend
-py -3.11 -m venv .venv
+Backend PowerShell:
+```powershell
+cd C:\Development\Global-AI-Content-Studio-GACS\backend
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+where.exe ffmpeg
+where.exe ffprobe
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe -m uvicorn main:app --host 127.0.0.1 --port 8765
 ```
-Use py -3.12 if that is your installed version. Optionally set $env:GACS_DATA='E:\GACS-Storage\data' before starting backend (replace drive letter).
-
-Frontend:
-```
-cd C:\Development\Global-AI-Content-Studio\frontend
+If .venv is missing, first run `py -3.11 -m venv .venv`. Keep Ollama running. Frontend in another terminal:
+```powershell
+cd C:\Development\Global-AI-Content-Studio-GACS\frontend
 npm install
 npm run dev
 ```
-Open http://127.0.0.1:5173. Ensure Ollama is running; use `ollama list` and if needed `ollama pull qwen2.5:7b` (internet required for initial download).
-
-## Acceptance checks
-Hardware diagnostics load; create a 1-minute project; select it and generate chapter 1; export script; refresh and verify persistence. Create a 59-minute project (12 chapters) and verify chapter selection. Chapter generation is manual and appends output, including repeated requests. Duration is a narration target, not measured video length. Scripts need fact-checking. No actual MP4 generation in this release. No authentication; bind only to localhost. Dependencies require internet at installation. Hardware detection reports NVIDIA if nvidia-smi is available; Intel GPU/NPU benchmarking is future work.
+Open http://127.0.0.1:5173. Select an existing project, choose a matching installed Windows voice, and render existing script. Or create a short project and Generate complete video. Generate all chapters replaces existing script; chapter generation replaces that chapter. Save edits before leaving the project. Jobs run in memory and are lost on backend restart. Output is backend/data/projects/<UUID>/final.mp4 (or under GACS_DATA if configured). Intermediate assets are retained. A previous successful video remains available if a new render fails. Subtitle timing is approximate, with selectable MP4 subtitles and separate SRT. Slides are static 720p, not AI images; actual duration follows speech. Voice quality/language depends on installed Windows SAPI voices; complex scripts may require future typography improvements. Test a short English video first. No paid API calls. Dependencies need internet on first install. Linux synthetic audio rendering tested; Windows SAPI, Ollama integration and browser build require local validation.
