@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 ROOT=Path(os.getenv('GACS_DATA', str(Path(__file__).parent/'data')))
 ROOT.mkdir(parents=True,exist_ok=True)
-app=FastAPI(title='GACS',version='0.9.0')
+app=FastAPI(title='GACS',version='0.10.0')
 app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['*'],allow_headers=['*'])
 def db():
     c=sqlite3.connect(ROOT/'projects.db'); c.row_factory=sqlite3.Row
@@ -339,3 +339,7 @@ def services():
         except Exception:ok=False
         return dict(name=name,port=port,online=ok)
     with ThreadPoolExecutor(max_workers=4) as pool:return list(pool.map(check,targets))
+
+import sys
+from dubbing import install as install_dubbing
+install_dubbing(sys.modules[__name__])
