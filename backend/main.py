@@ -6,7 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 ROOT=Path(os.getenv('GACS_DATA', str(Path(__file__).parent/'data')))
 ROOT.mkdir(parents=True,exist_ok=True)
-app=FastAPI(title='GACS',version='0.7.0')
+app=FastAPI(title='GACS',version='0.8.0')
 app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['*'],allow_headers=['*'])
 def db():
     c=sqlite3.connect(ROOT/'projects.db'); c.row_factory=sqlite3.Row
@@ -67,6 +67,7 @@ class Edit(BaseModel):
 class Build(BaseModel):
     model:str='qwen2.5:7b'
     mode:str='video'
+    edited:bool=False
     chapter:int=1
     voice:str=''
     engine:str='system'
@@ -183,7 +184,7 @@ def slide(scene,path,index,total,b):
 def stamp(t):
     ms=round(t*1000);return f'{ms//3600000:02}:{ms//60000%60:02}:{ms//1000%60:02},{ms%1000:03}'
 def render(id,script,b,update):
-    p=workspace(id);ss=scenes(script,max(10,round(b.scene_seconds*2.5)))
+    p=workspace(id);ss=json.loads((p/'edited_storyboard.json').read_text(encoding='utf-8')) if b.edited else scenes(script,max(10,round(b.scene_seconds*2.5)))
     from cinematic import prepare,fit
     cancelled=lambda: jobs[id].get("cancel_requested",False)
     if not ss:raise RuntimeError('No narration found')
@@ -191,6 +192,7 @@ def render(id,script,b,update):
         from visual import call
         if b.checkpoint not in call("/models/checkpoints"):raise RuntimeError("Checkpoint not installed")
         for i,s in enumerate(ss,1):
+            if s.get('image') and (p/'scene_images'/s['image']).is_file():continue
             source,prompt=prepare(s,i,p/"scene_images",b,project(id)["topic"],local,lambda stage:update(f"{stage}: scene {i}/{len(ss)}",10+int(65*(i-1)/len(ss))),cancelled)
             s.update(image=source.name,prompt=prompt)
             (p/'storyboard.json').write_text(json.dumps(ss,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -210,7 +212,7 @@ def render(id,script,b,update):
             speak(s['narration'],tmp,b.voice,b.engine,b.piper_model,b.rate)
             command([probe,'-v','error','-show_entries','format=duration',tmp]);tmp.replace(audio)
         if cancelled():raise InterruptedError('Cancelled')
-        if b.ai_images:fit(p/'scene_images'/s['image'],png,dimensions(b))
+        if s.get('image'):fit(p/'scene_images'/s['image'],png,dimensions(b))
         else:slide(s,png,i,len(ss),b)
         duration=float(command([probe,'-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',audio]).strip())
         w,h=dimensions(b)
@@ -261,6 +263,7 @@ def worker(id,b):
 def build(id:str,b:Build):
     project(id)
     if b.engine not in ('system','piper','edge') or b.resolution not in ('720p','1080p') or b.aspect not in ('16:9','9:16','1:1'):raise HTTPException(400,'Invalid production settings')
+    if b.edited and (b.mode!='video' or not (workspace(id)/'edited_storyboard.json').is_file()):raise HTTPException(400,'Save edited storyboard first')
     if b.mode not in ('all','chapter','full','video','storyboard'):raise HTTPException(400,'Invalid mode')
     with lock:
         if any(j['state']=='running' for j in jobs.values()):raise HTTPException(409,'Another job is running')
@@ -291,3 +294,38 @@ def scene_image(id:str,name:str):
 
 from visual import router as visual_router
 app.include_router(visual_router)
+
+class SceneEdit(BaseModel):
+    title:str=Field(max_length=500)
+    narration:str=Field(min_length=1,max_length=20000)
+    image:str|None=None
+    prompt:str=''
+class BoardEdit(BaseModel):
+    scenes:list[SceneEdit]=Field(min_length=1,max_length=2000)
+@app.get('/projects/{id}/editor')
+def editor_get(id:str):
+    p=workspace(id)
+    f=p/'edited_storyboard.json'
+    if not f.exists():f=p/'storyboard.json'
+    return json.loads(f.read_text(encoding='utf-8')) if f.exists() else []
+@app.post('/projects/{id}/editor')
+def editor_save(id:str,b:BoardEdit):
+    p=workspace(id)
+    with lock:
+        if jobs.get(id,{}).get('state')=='running':raise HTTPException(409,'Job running')
+        for s in b.scenes:
+            if not s.narration.strip():raise HTTPException(400,'Empty narration')
+            if s.image and (not re.fullmatch(r'[a-f0-9]{20}\.png',s.image) or not (p/'scene_images'/s.image).is_file()):raise HTTPException(400,'Invalid image')
+        f=p/'edited_storyboard.json';tmp=f.with_suffix('.tmp');tmp.write_text(json.dumps([s.model_dump() for s in b.scenes],ensure_ascii=False,indent=2),encoding='utf-8');tmp.replace(f)
+    return {'ok':True}
+@app.get('/services')
+def services():
+    from concurrent.futures import ThreadPoolExecutor
+    targets=[('Frontend',5173,'/'),('Backend',8765,'/openapi.json'),('ComfyUI',8188,'/system_stats'),('Ollama',11434,'/api/tags')]
+    def check(t):
+        name,port,path=t
+        try:
+            with urlopen(f'http://127.0.0.1:{port}{path}',timeout=3) as r:ok=r.status==200
+        except Exception:ok=False
+        return dict(name=name,port=port,online=ok)
+    with ThreadPoolExecutor(max_workers=4) as pool:return list(pool.map(check,targets))
