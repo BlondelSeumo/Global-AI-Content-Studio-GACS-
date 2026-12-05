@@ -37,3 +37,6 @@ Overlay on v0.5; preserve data, ComfyUI, generated, workflows and virtual enviro
 
 ## v0.7
 No new dependencies. Render existing script with unchanged settings to reuse cached audio and AI images. Clips are re-encoded. ETA is approximate. Speed applies to Windows and Edge only. Full job recovery and voice preview are deferred.
+
+## v0.9
+See UPGRADE-v0.9.md for cinematic controls and installation.

@@ -1,12 +1,13 @@
 import os, json, uuid, sqlite3, platform, shutil, subprocess
 from pathlib import Path
+from typing import Literal
 from urllib.request import urlopen, Request
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 ROOT=Path(os.getenv('GACS_DATA', str(Path(__file__).parent/'data')))
 ROOT.mkdir(parents=True,exist_ok=True)
-app=FastAPI(title='GACS',version='0.8.0')
+app=FastAPI(title='GACS',version='0.9.0')
 app.add_middleware(CORSMiddleware,allow_origins=['http://localhost:5173','http://127.0.0.1:5173'],allow_methods=['*'],allow_headers=['*'])
 def db():
     c=sqlite3.connect(ROOT/'projects.db'); c.row_factory=sqlite3.Row
@@ -75,6 +76,10 @@ class Build(BaseModel):
     resolution:str='720p'
     aspect:str='16:9'
     motion:bool=True
+    camera:Literal["zoom_in","zoom_out","pan_left","pan_right","static"]="zoom_in"
+    transition:Literal["cut","fade","white"]="fade"
+    transition_seconds:float=Field(default=.4,ge=0,le=2)
+    subtitle_mode:Literal["soft","none"]="soft"
     music:str=''
     ai_images:bool=True
     checkpoint:str='v1-5-pruned-emaonly.safetensors'
@@ -186,6 +191,7 @@ def stamp(t):
 def render(id,script,b,update):
     p=workspace(id);ss=json.loads((p/'edited_storyboard.json').read_text(encoding='utf-8')) if b.edited else scenes(script,max(10,round(b.scene_seconds*2.5)))
     from cinematic import prepare,fit
+    from effects import video_filter
     cancelled=lambda: jobs[id].get("cancel_requested",False)
     if not ss:raise RuntimeError('No narration found')
     if b.ai_images:
@@ -216,8 +222,10 @@ def render(id,script,b,update):
         else:slide(s,png,i,len(ss),b)
         duration=float(command([probe,'-v','error','-show_entries','format=duration','-of','default=nw=1:nk=1',audio]).strip())
         w,h=dimensions(b)
-        filters=['-vf',f"zoompan=z='min(1.035,1+on*0.00015)':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':d=1:s={w}x{h}:fps=30"] if b.motion else []
-        command([ff,'-y','-loop','1','-framerate','30','-i',png,'-i',audio,*filters,'-c:v','libx264','-preset','ultrafast','-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2','-shortest',clip]);clips.append(clip.name)
+        camera=s.get('camera') or b.camera if b.motion else 'static'
+        transition=s.get('transition') or b.transition
+        filters=['-vf',video_filter(w,h,duration,camera,transition,b.transition_seconds)]
+        command([ff,'-y','-filter_threads','2','-loop','1','-framerate','30','-i',png,'-i',audio,*filters,'-t',str(duration),'-c:v','libx264','-preset','veryfast','-crf','20','-pix_fmt','yuv420p','-c:a','aac','-ar','48000','-ac','2',clip]);clips.append(clip.name)
         words=s['narration'].split();chunks=[words[j:j+10] for j in range(0,len(words),10)]
         for j,ch in enumerate(chunks):subs.append(f'{len(subs)+1}\n{stamp(elapsed+duration*j/len(chunks))} --> {stamp(elapsed+duration*(j+1)/len(chunks))}\n'+ ' '.join(ch)+'\n')
         s['duration']=duration;s['status']='rendered';elapsed+=duration
@@ -225,7 +233,7 @@ def render(id,script,b,update):
     (work/'concat.txt').write_text('\n'.join("file '"+x+"'" for x in clips),encoding='utf-8');(p/'subtitles.srt').write_text('\n'.join(subs),encoding='utf-8');(p/'storyboard.json').write_text(json.dumps(ss,ensure_ascii=False,indent=2),encoding='utf-8')
     if cancelled():raise InterruptedError('Cancelled')
     update('Combining scenes',97)
-    command([ff,'-y','-f','concat','-safe','0','-i',work/'concat.txt','-i',p/'subtitles.srt','-map','0:v','-map','0:a','-map','1:0','-c:v','copy','-c:a','copy','-c:s','mov_text','-movflags','+faststart',p/'pending.mp4']);
+    command([ff,'-y','-f','concat','-safe','0','-i',work/'concat.txt',*(['-i',p/'subtitles.srt'] if b.subtitle_mode=='soft' else []),'-map','0:v','-map','0:a',*(['-map','1:0','-c:s','mov_text'] if b.subtitle_mode=='soft' else []),'-c:v','copy','-c:a','copy','-movflags','+faststart',p/'pending.mp4']);
     if b.music:
         if not Path(b.music).is_file():raise RuntimeError('Music file not found')
         command([ff,'-y','-i',p/'pending.mp4','-stream_loop','-1','-i',b.music,'-filter_complex',f'[1:a]volume={b.music_volume}[m];[0:a][m]amix=inputs=2:duration=first:normalize=0[a]','-map','0:v','-map','[a]','-map','0:s?','-c:v','copy','-c:a','aac','-c:s','copy','-movflags','+faststart',p/'mixed.mp4']);(p/'mixed.mp4').replace(p/'pending.mp4')
@@ -300,6 +308,8 @@ class SceneEdit(BaseModel):
     narration:str=Field(min_length=1,max_length=20000)
     image:str|None=None
     prompt:str=''
+    camera:Literal['zoom_in','zoom_out','pan_left','pan_right','static']|None=None
+    transition:Literal['cut','fade','white']|None=None
 class BoardEdit(BaseModel):
     scenes:list[SceneEdit]=Field(min_length=1,max_length=2000)
 @app.get('/projects/{id}/editor')
