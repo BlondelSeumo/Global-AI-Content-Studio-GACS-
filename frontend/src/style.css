@@ -3,3 +3,5 @@ main{max-width:1200px;display:flex;gap:24px;align-items:flex-start}aside{positio
 
 .visual-gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px}.visual-gallery img{width:100%;height:auto;border-radius:8px}.visual-gallery article{min-width:0}
 .scene-strip{display:flex;overflow-x:auto;gap:8px;margin:16px 0}.scene-strip button{min-width:150px;max-width:220px;white-space:normal}.scene-strip small{display:block}.active-scene{outline:3px solid #72c9d1;outline-offset:-3px}fieldset{border:1px solid #34485f;border-radius:8px;padding:12px;min-width:0}
+
+input[type=checkbox]{display:inline-block;width:auto;margin-right:8px}
